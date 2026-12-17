@@ -1,4 +1,4 @@
-name: migrate-to-supabase
+name: migrate-databases
 on: workflow_dispatch
 permissions: {}
 
@@ -19,24 +19,32 @@ jobs:
       SRC_simple1: ${{ secrets.SRC_SIMPLE1 }}
       SRC_simple2: ${{ secrets.SRC_SIMPLE2 }}
       SRC_simple3: ${{ secrets.SRC_SIMPLE3 }}
-      TARGET: ${{ secrets.SUPABASE_URL }}
+      TARGET: ${{ secrets.SUPABASE_URL || secrets.DEST_DB_URL }}
       BACKUP_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
     steps:
       - name: Migrate
         shell: bash
         run: |
           set -euo pipefail
-          : "${TARGET:?SUPABASE_URL is missing}"
-          : "${BACKUP_PASSWORD:?BACKUP_PASSWORD is missing}"
+          # check every secret first and report all missing ones together
+          missing=0
+          [ -n "$TARGET" ] || { echo "::error::Add the secret SUPABASE_URL (or DEST_DB_URL)"; missing=1; }
+          [ -n "$BACKUP_PASSWORD" ] || { echo "::error::Add the secret BACKUP_PASSWORD"; missing=1; }
+          for app in civicflow3 civicflow2 simple1 simple2 simple3; do
+            var="SRC_$app"
+            [ -n "${!var}" ] || { echo "::error::Add the secret SRC_${app^^}"; missing=1; }
+          done
+          [ "$missing" = "0" ] || exit 1
+          psql "$TARGET" -qAtc "select 1" >/dev/null || { echo "::error::Cannot connect to the destination database"; exit 1; }
+
           mkdir -p backup work
           LOCAL=postgresql://postgres:tmp@tmp:5432
 
           for app in civicflow3 civicflow2 simple1 simple2 simple3; do
             var="SRC_$app"; src="${!var}"
-            : "${src:?secret for $app is missing}"
 
             exists=$(psql "$TARGET" -Atc "select count(*) from pg_namespace where nspname='$app'")
-            if [ "$exists" != "0" ]; then echo "$app: already in Supabase, skipped"; continue; fi
+            if [ "$exists" != "0" ]; then echo "$app: already in destination, skipped"; continue; fi
 
             # 1) encrypted backup of the source
             pg_dump "$src" --no-owner --no-privileges -f "work/$app.sql"
@@ -51,7 +59,7 @@ jobs:
             psql "$LOCAL/$app" -qc "alter schema public rename to $app"
             pg_dump "$LOCAL/$app" -n "$app" --no-owner --no-privileges -f "work/$app.moved.sql"
 
-            # 3) load into Supabase, all or nothing
+            # 3) load into the destination, all or nothing
             psql "$TARGET" -q -v ON_ERROR_STOP=1 --single-transaction -f "work/$app.moved.sql" >/dev/null
 
             # 4) compare row counts
