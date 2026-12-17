@@ -1,0 +1,72 @@
+name: migrate-to-supabase
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    container: postgres:18
+    services:
+      tmp:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: tmp
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      SRC_civicflow3: ${{ secrets.SRC_CIVICFLOW3 }}
+      SRC_civicflow2: ${{ secrets.SRC_CIVICFLOW2 }}
+      SRC_simple1: ${{ secrets.SRC_SIMPLE1 }}
+      SRC_simple2: ${{ secrets.SRC_SIMPLE2 }}
+      SRC_simple3: ${{ secrets.SRC_SIMPLE3 }}
+      TARGET: ${{ secrets.SUPABASE_URL }}
+      BACKUP_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
+    steps:
+      - name: Migrate
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${TARGET:?SUPABASE_URL is missing}"
+          : "${BACKUP_PASSWORD:?BACKUP_PASSWORD is missing}"
+          mkdir -p backup work
+          LOCAL=postgresql://postgres:tmp@tmp:5432
+
+          for app in civicflow3 civicflow2 simple1 simple2 simple3; do
+            var="SRC_$app"; src="${!var}"
+            : "${src:?secret for $app is missing}"
+
+            exists=$(psql "$TARGET" -Atc "select count(*) from pg_namespace where nspname='$app'")
+            if [ "$exists" != "0" ]; then echo "$app: already in Supabase, skipped"; continue; fi
+
+            # 1) encrypted backup of the source
+            pg_dump "$src" --no-owner --no-privileges -f "work/$app.sql"
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:BACKUP_PASSWORD \
+              -in "work/$app.sql" -out "backup/$app.sql.enc"
+
+            # 2) load into a temporary database and rename the schema
+            psql "$LOCAL/postgres" -qc "create database $app"
+            psql "$LOCAL/$app" -q -v ON_ERROR_STOP=1 -f "work/$app.sql" >/dev/null
+            extra=$(psql "$LOCAL/$app" -Atc "select count(*) from pg_tables where schemaname not in ('public','pg_catalog','information_schema')")
+            if [ "$extra" != "0" ]; then echo "$app: has tables outside public, stopping"; exit 1; fi
+            psql "$LOCAL/$app" -qc "alter schema public rename to $app"
+            pg_dump "$LOCAL/$app" -n "$app" --no-owner --no-privileges -f "work/$app.moved.sql"
+
+            # 3) load into Supabase, all or nothing
+            psql "$TARGET" -q -v ON_ERROR_STOP=1 --single-transaction -f "work/$app.moved.sql" >/dev/null
+
+            # 4) compare row counts
+            for t in $(psql "$LOCAL/$app" -Atc "select format('%I',tablename) from pg_tables where schemaname='$app'"); do
+              a=$(psql "$LOCAL/$app" -Atc "select count(*) from $app.$t")
+              b=$(psql "$TARGET" -Atc "select count(*) from $app.$t")
+              echo "$app.$t source=$a target=$b"
+              [ "$a" = "$b" ] || { echo "MISMATCH in $app.$t"; exit 1; }
+            done
+          done
+
+      - name: Keep encrypted backups
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backups
+          path: backup/
+          retention-days: 30
