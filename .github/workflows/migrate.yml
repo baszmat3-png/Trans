@@ -54,20 +54,26 @@ jobs:
             # 2) load into a temporary database and rename the schema
             psql "$LOCAL/postgres" -qc "create database $app"
             psql "$LOCAL/$app" -q -v ON_ERROR_STOP=1 -f "work/$app.sql" >/dev/null
-            extra=$(psql "$LOCAL/$app" -Atc "select count(*) from pg_tables where schemaname not in ('public','pg_catalog','information_schema')")
-            if [ "$extra" != "0" ]; then echo "$app: has tables outside public, stopping"; exit 1; fi
+            # public becomes $app, any other schema becomes ${app}_<name>
+            others=$(psql "$LOCAL/$app" -Atc "select nspname from pg_namespace n where nspname !~ '^pg_' and nspname not in ('public','information_schema') and not exists (select 1 from pg_depend d where d.classid='pg_namespace'::regclass and d.objid=n.oid and d.deptype='e') order by 1")
             psql "$LOCAL/$app" -qc "alter schema public rename to $app"
-            pg_dump "$LOCAL/$app" -n "$app" --no-owner --no-privileges -f "work/$app.moved.sql"
+            schemas=(-n "$app"); list="'$app'"
+            for s in $others; do
+              echo "$app: schema $s -> ${app}_$s"
+              psql "$LOCAL/$app" -v ON_ERROR_STOP=1 -qc "alter schema \"$s\" rename to \"${app}_$s\""
+              schemas+=(-n "${app}_$s"); list="$list,'${app}_$s'"
+            done
+            pg_dump "$LOCAL/$app" "${schemas[@]}" --no-owner --no-privileges -f "work/$app.moved.sql"
 
             # 3) load into the destination, all or nothing
             psql "$TARGET" -q -v ON_ERROR_STOP=1 --single-transaction -f "work/$app.moved.sql" >/dev/null
 
             # 4) compare row counts
-            for t in $(psql "$LOCAL/$app" -Atc "select format('%I',tablename) from pg_tables where schemaname='$app'"); do
-              a=$(psql "$LOCAL/$app" -Atc "select count(*) from $app.$t")
-              b=$(psql "$TARGET" -Atc "select count(*) from $app.$t")
-              echo "$app.$t source=$a target=$b"
-              [ "$a" = "$b" ] || { echo "MISMATCH in $app.$t"; exit 1; }
+            for t in $(psql "$LOCAL/$app" -Atc "select format('%I.%I',schemaname,tablename) from pg_tables where schemaname in ($list)"); do
+              a=$(psql "$LOCAL/$app" -Atc "select count(*) from $t")
+              b=$(psql "$TARGET" -Atc "select count(*) from $t")
+              echo "$t source=$a target=$b"
+              [ "$a" = "$b" ] || { echo "MISMATCH in $t"; exit 1; }
             done
           done
 
